@@ -31,6 +31,35 @@
         LT.renderReadiness(document.getElementById("readiness-box"), out.readiness);
       } catch (ex) { LT.flash(ex, true); }
     };
+    document.getElementById("btn-lock-load").onclick = () => loadDetail().catch((e) => LT.flash(e, true));
+    document.getElementById("ph-change-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const id = pickId();
+        const fd = new FormData(e.target);
+        const body = { ph: fd.get("ph"), reason: fd.get("reason") };
+        const out = await LT.post(api + "/" + id + "/ph-change", body);
+        document.getElementById("ph-change-out").textContent = JSON.stringify(out, null, 2);
+        LT.flash("改酸心愿已入切流账册，主档恒零", false);
+        await loadDetail();
+      } catch (ex) { LT.flash(ex, true); }
+    };
+  }
+  function pickId() {
+    const v = document.getElementById("lock-id").value.trim();
+    if (!v) throw new Error("请先填写槽位 ID");
+    return v;
+  }
+  async function loadDetail() {
+    const id = pickId();
+    const d = await LT.get(api + "/" + id);
+    const box = document.getElementById("lock-card");
+    const tone = d.health === "drift" ? "warn" : (d.locked ? "ok" : "");
+    box.innerHTML =
+      `<span class="chip ${tone}">${d.health}</span> ` +
+      `<span class="muted">主档 ph=${d.item.ph} · 定格酸=${d.frozen_ph ?? "—"} · 槽态=${d.slot_state ?? "—"}</span><br/>` +
+      `<span class="muted">影子 ph=${d.shadow_ph ?? "—"} · 读轨=${d.read_track} · 活改=${d.open_change ? "有" : "无"}</span><br/>` +
+      (d.lock_reason ? `<span class="chip ${d.locked ? "warn" : ""}">${d.lock_reason}</span>` : "");
   }
   function start() {
     bind();

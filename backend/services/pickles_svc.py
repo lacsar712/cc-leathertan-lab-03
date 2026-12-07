@@ -6,6 +6,191 @@ from typing import Any
 
 from db import audit, connect, now_iso
 
+# 跑态：槽位仍在升温/降温/进行中，主档酸碱度必须锁死，不许漂移。
+RUNNING_STATES = {"升温中", "降温中", "进行中"}
+
+
+def _slot(conn, item_id: int) -> dict[str, Any] | None:
+    r = conn.execute("SELECT * FROM pickle_slot WHERE pickle_id=?", (item_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def _latest_shadow(conn, item_id: int) -> dict[str, Any] | None:
+    r = conn.execute(
+        "SELECT * FROM ph_shadow WHERE pickle_id=? ORDER BY id DESC LIMIT 1", (item_id,)
+    ).fetchone()
+    return dict(r) if r else None
+
+
+def _open_change(conn, item_id: int) -> bool:
+    r = conn.execute(
+        "SELECT COUNT(*) AS c FROM ph_change_ledger WHERE pickle_id=? AND committed=1 AND kind='wish'",
+        (item_id,),
+    ).fetchone()
+    return int(r["c"]) > 0
+
+
+def open_slot(item_id: int, actor: str) -> dict[str, Any]:
+    """开槽定格：把当前主档 ph 钉成定格酸，槽位进入跑态。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        if _slot(conn, item_id):
+            raise ValueError("槽位已开，不可重复开槽")
+        conn.execute(
+            "INSERT INTO pickle_slot(pickle_id, frozen_ph, slot_state, opened_by, opened_at) VALUES (?,?,?,?,?)",
+            (item_id, float(item["ph"]), "running", actor, now_iso()),
+        )
+        conn.commit()
+    audit("pickle_slot", item_id, "open", f"开槽定格酸={item['ph']}", actor)
+    return get_detail(item_id)
+
+
+def update_ph(item_id: int, ph: float, actor: str, reason: str = "") -> dict[str, Any]:
+    """改酸操作钉在浸酸详情：跑态槽位主档酸碱度锁死，不许漂移。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        slot = _slot(conn, item_id)
+    if slot and slot["slot_state"] == "running":
+        raise ValueError(
+            "跑态槽位酸碱度已锁写：主档 ph 定格于开槽值，改酸请走切流账册影子轨"
+        )
+    # 无跑态槽位的试酸档允许直接改主档（仍受 ph 必填约束）。
+    new_ph = float(ph)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE pickle_bath SET ph=?, updated_at=? WHERE id=?",
+            (new_ph, now_iso(), item_id),
+        )
+        conn.commit()
+    audit("pickle_bath", item_id, "ph", f"改酸 {item['ph']} -> {new_ph} {reason}".strip(), actor)
+    return get_detail(item_id)
+
+
+def request_ph_change(item_id: int, ph: float, reason: str, actor: str) -> dict[str, Any]:
+    """改酸心愿写入切流账册，并旁路物化一轨影子酸切片；主轨酸碱度恒零。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    value = float(ph)
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO ph_change_ledger(pickle_id, requested_ph, reason, actor, committed, kind, created_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (item_id, value, reason, actor, 1, "wish", now_iso()),
+        )
+        conn.execute(
+            "INSERT INTO ph_shadow(pickle_id, shadow_ph, track, reason, actor, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (item_id, value, "shadow-readonly", reason, actor, now_iso()),
+        )
+        conn.commit()
+    audit("pickle_bath", item_id, "ph-shadow", f"活改心愿 ph={value} {reason}".strip(), actor)
+    return {
+        "ok": True,
+        "pickle_id": item_id,
+        "requested_ph": value,
+        "read_track": "shadow-readonly",
+        "main_ph": float(item["ph"]),
+        "reason": reason,
+    }
+
+
+def close_slot(item_id: int, actor: str) -> dict[str, Any]:
+    """结案：槽位退出跑态，主档定格酸封存，转鼓改绑定格酸只读引用。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        slot = _slot(conn, item_id)
+        if not slot:
+            raise ValueError("槽位未开，不可结案")
+        if slot["slot_state"] == "closed":
+            raise ValueError("槽位已结案")
+        conn.execute(
+            "UPDATE pickle_slot SET slot_state='closed', closed_at=? WHERE pickle_id=?",
+            (now_iso(), item_id),
+        )
+        conn.commit()
+    audit("pickle_slot", item_id, "close", f"结案定格酸={item['ph']}", actor)
+    return get_detail(item_id)
+
+
+def get_detail(item_id: int) -> dict[str, Any]:
+    """浸酸详情卡：跑态锁写、漂移红、影子切片与只读新轨。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        slot = _slot(conn, item_id)
+        shadow = _latest_shadow(conn, item_id)
+        open_change = _open_change(conn, item_id)
+    shadow_ph = float(shadow["shadow_ph"]) if shadow else None
+    drift = False
+    locked = False
+    lock_reason = None
+    health = "no-slot"
+    read_track = "main"
+    if slot:
+        running = slot["slot_state"] == "running"
+        frozen = float(slot["frozen_ph"])
+        if running:
+            locked = True
+            locked_id = slot["slot_state"]
+            read_track = "main-held"
+            lock_reason = f"跑态槽位[{locked_id}]酸碱度已锁写：开槽定格 {frozen}，活改不得漂移主档"
+            drift = abs(float(item["ph"]) - frozen) > 1e-9
+            health = "drift" if drift else "running-locked"
+        else:
+            read_track = "frozen-readonly"
+            health = "closed"
+    return {
+        "item": item,
+        "frozen_ph": float(slot["frozen_ph"]) if slot else None,
+        "slot_state": slot["slot_state"] if slot else None,
+        "shadow_ph": shadow_ph,
+        "shadow_track": shadow["track"] if shadow else None,
+        "open_change": open_change,
+        "drift": drift,
+        "locked": locked,
+        "lock_reason": lock_reason,
+        "health": health,
+        "read_track": read_track,
+    }
+
+
+def ph_lock_report() -> dict[str, Any]:
+    """酸碱主表零涨自检：跑态锁写、漂移、争用三读数。"""
+    with connect() as conn:
+        baths = conn.execute("SELECT id, ph, status FROM pickle_bath").fetchall()
+        slots = conn.execute(
+            "SELECT pickle_id, frozen_ph, slot_state FROM pickle_slot"
+        ).fetchall()
+        contention = conn.execute(
+            "SELECT COUNT(*) AS c FROM ph_change_ledger WHERE kind='contention'"
+        ).fetchone()["c"]
+        shadow_n = conn.execute("SELECT COUNT(*) AS c FROM ph_shadow").fetchone()["c"]
+    running = sum(1 for r in baths if r["status"] in RUNNING_STATES)
+    drift = 0
+    for s in slots:
+        if s["slot_state"] != "running":
+            continue
+        b = next((r for r in baths if int(r["id"]) == int(s["pickle_id"])), None)
+        if b and abs(float(b["ph"]) - float(s["frozen_ph"])) > 1e-9:
+            drift += 1
+    closed = sum(1 for s in slots if s["slot_state"] == "closed")
+    return {
+        "running": running,
+        "drift": drift,
+        "contention": int(contention),
+        "closed": closed,
+        "shadow_slices": int(shadow_n),
+        "main_ph_zero_drift": drift == 0,
+    }
+
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
@@ -99,6 +284,7 @@ def page_bundle() -> dict[str, Any]:
         "summary": summarize(),
         "note": "软化浸酸写口只服务本工序；下游可读须走 tan_gate 联读。",
         "key_field": "pickle_no",
+        "ph_lock": ph_lock_report(),
     }
 
 

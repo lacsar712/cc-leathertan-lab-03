@@ -97,6 +97,36 @@ CREATE TABLE IF NOT EXISTS tan_cert(
   created_at TEXT,
   updated_at TEXT
 );
+CREATE TABLE IF NOT EXISTS pickle_slot(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pickle_id INTEGER NOT NULL UNIQUE,
+  frozen_ph REAL NOT NULL,
+  slot_state TEXT NOT NULL,
+  commit_token TEXT,
+  opened_by TEXT,
+  opened_at TEXT,
+  closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ph_change_ledger(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pickle_id INTEGER NOT NULL,
+  requested_ph REAL NOT NULL,
+  reason TEXT,
+  actor TEXT,
+  committed INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'wish',
+  commit_token TEXT,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS ph_shadow(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pickle_id INTEGER NOT NULL,
+  shadow_ph REAL NOT NULL,
+  track TEXT NOT NULL,
+  reason TEXT,
+  actor TEXT,
+  created_at TEXT
+);
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
@@ -111,6 +141,7 @@ CREATE TABLE IF NOT EXISTS audit_log(
 
 
 def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 

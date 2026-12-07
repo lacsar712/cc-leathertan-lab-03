@@ -31,6 +31,18 @@
         LT.renderReadiness(document.getElementById("readiness-box"), out.readiness);
       } catch (ex) { LT.flash(ex, true); }
     };
+    document.getElementById("btn-acid-gate").onclick = () => loadAcidGate().catch((e) => LT.flash(e, true));
+  }
+  async function loadAcidGate() {
+    const data = await LT.get(api + "/acid-gate");
+    const box = document.getElementById("acid-gate-box");
+    const rows = data.rows || [];
+    if (!rows.length) { box.innerHTML = '<p class="muted">暂无开槽槽位</p>'; return; }
+    box.innerHTML = "<table><thead><tr><th>pickle</th><th>定格酸</th><th>活改影子</th><th>读引用</th><th>进鼓</th><th>说明</th></tr></thead><tbody>" +
+      rows.map(r => "<tr><td>" + r.pickle_no + "</td><td>" + r.frozen_ph + "</td><td>" + (r.live_shadow_ph ?? "—") +
+        "</td><td>" + r.read_ref + "</td><td><span class=\"chip " + (r.green ? "ok" : "warn") + "\">" +
+        (r.green ? "可进鼓" : "等候") + "</span></td><td class=\"muted\">" + r.hint + "</td></tr>").join("") +
+      "</tbody></table>";
   }
   function start() {
     bind();

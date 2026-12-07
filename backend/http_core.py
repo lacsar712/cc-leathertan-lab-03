@@ -110,6 +110,21 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         return json_bytes(policy_bundle()) + (None, None, None)
 
     gate = import_module(f"services.{GATE_MOD}")
+    if method == "POST" and path == "/api/gate/acid-arbitrate":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        try:
+            res = gate.arbitrate_acid_change(
+                int((body or {}).get("pickle_id") or 0),
+                float((body or {}).get("ph")),
+                str((body or {}).get("reason") or ""),
+                u["username"],
+            )
+        except (ValueError, TypeError) as e:
+            return json_bytes({"error": str(e)}, 409) + (None, None, None)
+        return json_bytes(res) + (None, None, None)
     if method == "GET" and path.startswith("/api/gate/snapshot"):
         try:
             require_login(req)
@@ -174,5 +189,57 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             except ValueError as e:
                 return json_bytes({"error": str(e)}, 400) + (None, None, None)
             return json_bytes({"item": item}) + (None, None, None)
+
+        if path == base + "/acid-gate" and method == "GET" and slug == "drums":
+            try:
+                require_login(req)
+            except PermissionError:
+                return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+            svc = import_module(f"services.{modname}")
+            return json_bytes(svc.acid_gate_board()) + (None, None, None)
+        if slug == "pickles" and path.startswith(base + "/") and method in ("GET", "POST"):
+            tail = path[len(base) + 1:]
+            parts = tail.split("/")
+            if len(parts) == 1 and parts[0].isdigit() and method == "GET":
+                try:
+                    require_login(req)
+                except PermissionError:
+                    return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+                svc = import_module(f"services.{modname}")
+                try:
+                    detail = svc.get_detail(int(parts[0]))
+                except ValueError as e:
+                    return json_bytes({"error": str(e)}, 404) + (None, None, None)
+                return json_bytes(detail) + (None, None, None)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1] in (
+                "open", "close", "ph", "ph-change"
+            ):
+                try:
+                    u = require_write(req)
+                except PermissionError as e:
+                    return json_bytes({"error": str(e)}, 403) + (None, None, None)
+                svc = import_module(f"services.{modname}")
+                item_id = int(parts[0])
+                action = parts[1]
+                try:
+                    if action == "open":
+                        out = svc.open_slot(item_id, u["username"])
+                        return json_bytes(out) + (None, None, None)
+                    if action == "close":
+                        out = svc.close_slot(item_id, u["username"])
+                        return json_bytes(out) + (None, None, None)
+                    if action == "ph":
+                        out = svc.update_ph(
+                            item_id, float((body or {}).get("ph")),
+                            u["username"], str((body or {}).get("reason") or ""),
+                        )
+                        return json_bytes(out) + (None, None, None)
+                    out = svc.request_ph_change(
+                        item_id, float((body or {}).get("ph")),
+                        str((body or {}).get("reason") or ""), u["username"],
+                    )
+                    return json_bytes(out) + (None, None, None)
+                except (ValueError, TypeError) as e:
+                    return json_bytes({"error": str(e)}, 409) + (None, None, None)
 
     return 404, b"not found", "text/plain", None, None, None

@@ -2,7 +2,64 @@
 """联读门闩 · 皮革鞣制台。"""
 from __future__ import annotations
 from typing import Any
-from db import connect
+from db import audit, connect, now_iso
+
+
+def arbitrate_acid_change(item_id: int, ph: float, reason: str, actor: str) -> dict[str, Any]:
+    """同槽双终端并发改酸裁决：BEGIN IMMEDIATE 串行化，至多一笔成功，失败方整段回撤。"""
+    value = float(ph)
+    conn = connect()
+    try:
+        conn.isolation_level = None
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT s.frozen_ph, s.slot_state, s.commit_token, b.ph, b.status "
+            "FROM pickle_slot s JOIN pickle_bath b ON b.id=s.pickle_id WHERE s.pickle_id=?",
+            (item_id,),
+        ).fetchone()
+        if not row:
+            conn.execute("ROLLBACK")
+            raise ValueError("槽位不存在")
+        if row["slot_state"] != "running":
+            conn.execute("ROLLBACK")
+            raise ValueError("槽位非跑态，不可改酸")
+        if row["commit_token"]:
+            # 争用输家：写入争用账册（committed=0），余波整段回撤。
+            conn.execute(
+                "INSERT INTO ph_change_ledger(pickle_id, requested_ph, reason, actor, committed, kind, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (item_id, value, reason, actor, 0, "contention", now_iso()),
+            )
+            conn.execute("COMMIT")
+            raise ValueError("争用：同槽已被改酸，请刷新后重试")
+        token = f"{actor}:{now_iso()}"
+        conn.execute(
+            "UPDATE pickle_slot SET commit_token=? WHERE pickle_id=? AND commit_token IS NULL",
+            (token, item_id),
+        )
+        conn.execute(
+            "INSERT INTO ph_change_ledger(pickle_id, requested_ph, reason, actor, committed, kind, commit_token, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (item_id, value, reason, actor, 1, "wish", token, now_iso()),
+        )
+        conn.execute(
+            "INSERT INTO ph_shadow(pickle_id, shadow_ph, track, reason, actor, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (item_id, value, "shadow-readonly", reason, actor, now_iso()),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    audit("pickle_bath", item_id, "ph-arbitrate", f"争用裁决胜出 ph={value} {reason}".strip(), actor)
+    return {
+        "ok": True,
+        "pickle_id": item_id,
+        "requested_ph": value,
+        "read_track": "shadow-readonly",
+        "main_ph": float(row["ph"]),
+        "commit_token": token,
+        "reason": reason,
+    }
 
 
 def snapshot(ref: str = "") -> dict[str, Any]:

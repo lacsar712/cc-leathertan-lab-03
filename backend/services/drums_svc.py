@@ -7,6 +7,59 @@ from typing import Any
 from db import audit, connect, now_iso
 
 
+def acid_gate_board() -> dict[str, Any]:
+    """转鼓等候水线：只认开槽定格酸；活改影子酸挂等候，不得标成可进鼓绿。"""
+    with connect() as conn:
+        slots = conn.execute(
+            "SELECT s.pickle_id, s.frozen_ph, s.slot_state, b.pickle_no, b.ph "
+            "FROM pickle_slot s JOIN pickle_bath b ON b.id=s.pickle_id ORDER BY s.pickle_id DESC"
+        ).fetchall()
+        shadows = {}
+        for r in conn.execute(
+            "SELECT pickle_id, shadow_ph FROM ph_shadow ORDER BY id DESC"
+        ).fetchall():
+            shadows.setdefault(r["pickle_id"], float(r["shadow_ph"]))
+    rows: list[dict[str, Any]] = []
+    for s in slots:
+        pid = int(s["pickle_id"])
+        frozen = float(s["frozen_ph"])
+        shadow = shadows.get(pid)
+        closed = s["slot_state"] == "closed"
+        if closed:
+            read_ref = f"pickle_bath:{pid}#frozen"
+            green = True
+            health = "frozen-bound"
+            hint = "已结案，转鼓绑定格酸只读引用；活改影子进只读新轨，不混读。"
+        else:
+            read_ref = f"pickle_bath:{pid}"
+            green = False
+            health = "live-hold"
+            hint = "跑态活改酸挂等候水线，不得进鼓绿；以开槽定格酸为进鼓依据" + (
+                f"，活改影子 {shadow}" if shadow is not None else ""
+            )
+        rows.append(
+            {
+                "pickle_id": pid,
+                "pickle_no": s["pickle_no"],
+                "frozen_ph": frozen,
+                "live_shadow_ph": shadow,
+                "read_ref": read_ref,
+                "read_basis": "定格酸" if closed else "开槽定格",
+                "note_track": read_ref,
+                "green": green,
+                "health": health,
+                "read_track": "frozen-readonly" if closed else "main-held",
+                "hint": hint,
+            }
+        )
+    return {
+        "title": "鞣制转鼓 · 等候水线",
+        "rows": rows,
+        "lime_echo": [],  # 浸灰水线不浮现伪造新酸值（影子不回流浸灰）
+        "rule": "转鼓只引用开槽定格酸；跑态活改不得混入结案读轨。",
+    }
+
+
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM tan_drum ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
